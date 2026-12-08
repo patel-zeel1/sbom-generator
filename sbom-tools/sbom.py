@@ -208,7 +208,14 @@ class SBOMScanner:
             )
 
             if result.returncode == 0:
-                return  # Success!
+                if not self._is_valid_git_repo(destination, repo_url):
+                    raise RuntimeError(
+                        f"Cloned repository failed validation: {destination}. "
+                        "The Git root or origin URL does not match."
+                    )
+
+                print("  -> Clone completed and repository validation passed.")
+                return
 
             error_msg = result.stderr.strip() or result.stdout.strip() or "Unknown error"
             
@@ -237,8 +244,74 @@ class SBOMScanner:
             else:
                 raise RuntimeError(f"Failed to clone repository {repo_url}: {error_msg}")
 
-    def _update_repo(self, repo_path: Path):
-        """Update cached repository to latest version"""
+    def _is_valid_git_repo(self, repo_path: Path, expected_url: str) -> bool:
+        """Verify that a directory is an independent Git repository with the expected origin."""
+        try:
+            repo_path = Path(repo_path).resolve(strict=True)
+            project_root = Config.PROJECT_ROOT.resolve()
+
+            if not repo_path.is_dir() or repo_path == project_root:
+                return False
+
+            result = subprocess.run(
+                [*self.git_command, "-C", str(repo_path),
+                 "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=15
+            )
+
+            if result.returncode != 0:
+                return False
+
+            git_root = Path(result.stdout.strip()).resolve()
+            if git_root != repo_path:
+                return False
+
+            remote = subprocess.run(
+                [*self.git_command, "-C", str(repo_path),
+                 "remote", "get-url", "origin"],
+                capture_output=True,
+                text=True,
+                timeout=15
+            )
+
+            if remote.returncode != 0:
+                return False
+
+            def normalize_url(url: str) -> str:
+                return url.strip().lower().removesuffix(".git").rstrip("/")
+
+            return normalize_url(remote.stdout) == normalize_url(expected_url)
+
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return False
+
+    def _is_valid_cache_repo(self, repo_path: Path, expected_url: str) -> bool:
+        """Verify that a valid independent Git repository is inside repo-cache."""
+        try:
+            repo_path = Path(repo_path).resolve(strict=True)
+            cache_root = Config.REPO_CACHE_DIR.resolve()
+
+            try:
+                repo_path.relative_to(cache_root)
+            except ValueError:
+                return False
+
+            return self._is_valid_git_repo(repo_path, expected_url)
+
+        except (OSError, ValueError):
+            return False
+
+
+    def _update_repo(self, repo_path: Path, expected_url: str):
+        """Update a cache only after verifying its Git root and remote."""
+        if not self._is_valid_cache_repo(repo_path, expected_url):
+            raise RuntimeError(
+                f"Unsafe or invalid Git cache: {repo_path}. "
+                "Refusing to run Git update commands."
+            )
+
         print("  -> Updating cached repository...")
         if self.shallow_clone:
             fetch_cmd = [*self.git_command, "-C", str(repo_path), "fetch", "--depth", "1", "origin"]
@@ -249,61 +322,71 @@ class SBOMScanner:
                 [*self.git_command, "-C", str(repo_path), "pull", "--rebase"]
             ]
 
+        
         for cmd in commands:
             lock_file = repo_path / ".git" / "index.lock"
+
             if lock_file.exists():
-                try:
-                    lock_file.unlink()
-                except OSError as exc:
-                    raise RuntimeError(f"Failed to remove stale git lock: {exc}") from exc
+                raise RuntimeError(
+                    f"Git lock file exists: {lock_file}. "
+                    "Check whether another Git operation is running. "
+                    "No lock file was deleted."
+                )
 
             result = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=600  # Reduced from 300 to 180 seconds (3 minutes)
+                timeout=600
             )
-            if result.returncode == 0:
-                continue
 
-            stderr = result.stderr or ""
-            if "index.lock" in stderr:
-                lock_file = repo_path / ".git" / "index.lock"
-                if lock_file.exists():
-                    try:
-                        lock_file.unlink()
-                    except OSError as exc:
-                        raise RuntimeError(f"Failed to remove git lock: {exc}") from exc
-                    retry = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        timeout=900
+            if result.returncode != 0:
+                stderr = result.stderr or result.stdout or "Unknown Git error"
+
+                if "index.lock" in stderr:
+                    raise RuntimeError(
+                        f"Git could not acquire its index lock: {stderr}. "
+                        "No lock file was deleted."
                     )
-                    if retry.returncode == 0:
-                        continue
-                    stderr = retry.stderr or stderr
 
-            raise RuntimeError(f"Failed to update repository: {stderr}")
+                raise RuntimeError(f"Failed to update repository: {stderr}")
 
     def _clone_and_scan_github(self, owner: str, repo: str) -> Tuple[str, str, bool]:
-        """Prepare GitHub repo for scanning - returns (path, identifier, cleanup_needed)"""
+        """Prepare a GitHub repository for scanning without risking the project repo."""
         repo_url = f"https://github.com/{owner}/{repo}.git"
 
         if self.use_cache:
             cache_path = Config.REPO_CACHE_DIR / f"{owner}-{repo}"
+
             if cache_path.exists():
-                try:
-                    self._update_repo(cache_path)
-                except RuntimeError as err:
-                    print(f"  -> Cache update failed ({err}); recloning cache...")
-                    shutil.rmtree(cache_path, ignore_errors=True)
+                if not self._is_valid_cache_repo(cache_path, repo_url):
+                    # Preserve invalid cache contents; never delete them.
+                    backup_path = cache_path.with_name(
+                        f"{cache_path.name}.invalid-{uuid.uuid4().hex[:8]}"
+                    )
+                    print(
+                        "  -> Invalid cache detected. Preserving it at: "
+                        f"{backup_path}"
+                    )
+                    cache_path.rename(backup_path)
                     self._clone_repo(repo_url, cache_path)
+                else:
+                    try:
+                        self._update_repo(cache_path, repo_url)
+                    except RuntimeError as err:
+                        # Keep the existing cache if updating fails.
+                        print(
+                            f"  -> Cache update failed: {err}. "
+                            "Keeping the existing cache."
+                        )
             else:
                 self._clone_repo(repo_url, cache_path)
+
             return str(cache_path), f"{owner}/{repo}", False
 
-        temp_repo_path = Config.TEMP_DIR / f"{owner}-{repo}-{uuid.uuid4().hex[:8]}"
+        temp_repo_path = (
+            Config.TEMP_DIR / f"{owner}-{repo}-{uuid.uuid4().hex[:8]}"
+        )
         self._clone_repo(repo_url, temp_repo_path)
         return str(temp_repo_path), f"{owner}/{repo}", True
 
@@ -965,3 +1048,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
